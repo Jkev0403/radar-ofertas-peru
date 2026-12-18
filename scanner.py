@@ -60,6 +60,7 @@ MIN_EXTRA_DROP_FOR_REALERT = 5.0
 
 
 def get_db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
