@@ -1,0 +1,31 @@
+name: Radar de Ofertas 80%+
+
+on:
+  schedule:
+    # Se ejecuta cada hora en el minuto 0 (ej. 1:00, 2:00, 3:00...)
+    - cron: "0 * * * *"
+  workflow_dispatch: # Te da un botón para probarlo manualmente cuando quieras
+
+jobs:
+  escanear:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar librerías y Chromium
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium --with-deps
+
+      - name: Ejecutar scanner
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scanner.py
