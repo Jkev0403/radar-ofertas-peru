@@ -26,21 +26,28 @@ MIN_EXTRA_DROP_FOR_REALERT = 5.0
 # CONFIGURACIÓN DE TIENDAS Y CATEGORÍAS
 # ---------------------------------------------------------
 TARGETS = [
-    # --- FALABELLA ---
-    {
-        "store": "Falabella",
-        "category": "Tecnología",
-        "url": "https://www.falabella.com.pe/falabella-pe/category/cat40793/Tecnologia",
-        "fast": True,
-        "deep_pages": 5,
-    },
-    {
-        "store": "Falabella",
-        "category": "Perfumes",
-        "url": "https://www.falabella.com.pe/falabella-pe/category/cat40727/Perfumes",
-        "fast": False,
-        "deep_pages": 4,
-    },
+   # --- FALABELLA ---
+{
+    "store": "Falabella",
+    "category": "Tecnología",
+    "url": "https://www.falabella.com.pe/falabella-pe/category/cat40793/Tecnologia",
+    "fast": True,
+    "deep_pages": 5,
+},
+{
+    "store": "Falabella",
+    "category": "Descuentos CMR",
+    "url": "https://www.falabella.com.pe/falabella-pe/collection/descuentos-cmr",
+    "fast": True,
+    "deep_pages": 4,
+},
+{
+    "store": "Falabella",
+    "category": "Perfumes",
+    "url": "https://www.falabella.com.pe/falabella-pe/category/cat40727/Perfumes",
+    "fast": False,
+    "deep_pages": 4,
+},
     # --- OECHSLE ---
     {
         "store": "Oechsle",
