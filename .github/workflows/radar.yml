@@ -1,15 +1,26 @@
-name: Radar de Ofertas 80%+
+name: Radar de Ofertas Perú
 
 on:
   schedule:
-    # Se ejecuta cada hora en el minuto 0 (ej. 1:00, 2:00, 3:00...)
-    - cron: "0 * * * *"
-  workflow_dispatch: # Te da un botón para probarlo manualmente cuando quieras
+    # Barrido RÁPIDO (solo página 1): cada 20 minutos
+    - cron: "*/20 * * * *"
+    # Barrido PROFUNDO (varias páginas): cada 3 horas en el minuto 10
+    - cron: "10 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: "Tipo de barrido manual"
+        required: true
+        default: "rapido"
+        type: choice
+        options:
+          - rapido
+          - profundo
 
 jobs:
   escanear:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - name: Descargar código
         uses: actions/checkout@v4
@@ -19,13 +30,35 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Recuperar memoria de precios y alertas
+        uses: actions/cache@v4
+        with:
+          path: data/radar.db
+          key: radar-db-${{ github.run_id }}
+          restore-keys: |
+            radar-db-
+
       - name: Instalar librerías y Chromium
         run: |
           pip install -r requirements.txt
           playwright install chromium --with-deps
 
+      - name: Elegir modo de barrido
+        id: mode
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "SCAN_MODE=${{ github.event.inputs.modo }}" >> $GITHUB_ENV
+          elif [ "${{ github.event.schedule }}" = "10 */3 * * *" ]; then
+            echo "SCAN_MODE=profundo" >> $GITHUB_ENV
+          else
+            echo "SCAN_MODE=rapido" >> $GITHUB_ENV
+          fi
+
       - name: Ejecutar scanner
         env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scanner.py
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python scanner.py
