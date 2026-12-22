@@ -3,7 +3,8 @@ import re
 import json
 import time
 import sqlite3
-from urllib.parse import urljoin
+from statistics import median
+from urllib.parse import urljoin, urlparse, urlunparse
 from datetime import datetime, timezone
 import requests
 from bs4 import BeautifulSoup
@@ -14,49 +15,84 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(APP_DIR, ".env"))
 DB_PATH = os.path.join(APP_DIR, "data", "radar.db")
 
-# ---------------------------------------------------------
-# CONFIGURACIÓN: Categorías y umbral mínimo de 80%
-# ---------------------------------------------------------
-TARGETS = [
-    {
-        "store": "Falabella",
-        "category": "Tecnología (80%+)",
-        "url": "https://www.falabella.com.pe/falabella-pe/category/cat40793/Tecnologia",
-        "min_discount": 80.0,
-        "max_pages": None,
-    },
-    {
-        "store": "Falabella",
-        "category": "Perfumes (80%+)",
-        "url": "https://www.falabella.com.pe/falabella-pe/category/cat40727/Perfumes",
-        "min_discount": 80.0,
-        "max_pages": None,
-    },
-    {
-        "store": "Oechsle",
-        "category": "Tecnología (80%+)",
-        "url": "https://www.oechsle.pe/tecnologia",
-        "min_discount": 80.0,
-        "max_pages": None,
-    },
-    {
-        "store": "Oechsle",
-        "category": "Electrohogar (80%+)",
-        "url": "https://www.oechsle.pe/electrohogar",
-        "min_discount": 80.0,
-        "max_pages": None,
-    },
-    {
-        "store": "Oechsle",
-        "category": "Perfumes (80%+)",
-        "url": "https://www.oechsle.pe/belleza-y-accesorios/perfumes",
-        "min_discount": 80.0,
-        "max_pages": None,
-    },
-]
+# Modo de ejecución: "rapido" (solo página 1, categorías calientes) o "profundo" (varias páginas)
+SCAN_MODE = os.getenv("SCAN_MODE", "rapido").strip().lower()
 
 # Solo volver a alertar el mismo producto si baja al menos 5% más
 MIN_EXTRA_DROP_FOR_REALERT = 5.0
+
+# ---------------------------------------------------------
+# CONFIGURACIÓN DE TIENDAS Y CATEGORÍAS
+# ---------------------------------------------------------
+TARGETS = [
+    # --- FALABELLA ---
+    {
+        "store": "Falabella",
+        "category": "Tecnología",
+        "url": "https://www.falabella.com.pe/falabella-pe/category/cat40793/Tecnologia",
+        "fast": True,
+        "deep_pages": 5,
+    },
+    {
+        "store": "Falabella",
+        "category": "Perfumes",
+        "url": "https://www.falabella.com.pe/falabella-pe/category/cat40727/Perfumes",
+        "fast": False,
+        "deep_pages": 4,
+    },
+    # --- OECHSLE ---
+    {
+        "store": "Oechsle",
+        "category": "Tecnología",
+        "url": "https://www.oechsle.pe/tecnologia",
+        "fast": True,
+        "deep_pages": 4,
+    },
+    {
+        "store": "Oechsle",
+        "category": "Electrohogar",
+        "url": "https://www.oechsle.pe/electrohogar",
+        "fast": True,
+        "deep_pages": 4,
+    },
+    {
+        "store": "Oechsle",
+        "category": "Perfumes",
+        "url": "https://www.oechsle.pe/belleza-y-accesorios/perfumes",
+        "fast": False,
+        "deep_pages": 3,
+    },
+    # --- RIPLEY ---
+    {
+        "store": "Ripley",
+        "category": "Tecnología",
+        "url": "https://simple.ripley.com.pe/tecnologia",
+        "fast": True,
+        "deep_pages": 4,
+    },
+    # --- PLAZA VEA ---
+    {
+        "store": "Plaza Vea",
+        "category": "Tecnología",
+        "url": "https://www.plazavea.com.pe/tecnologia",
+        "fast": True,
+        "deep_pages": 4,
+    },
+    {
+        "store": "Plaza Vea",
+        "category": "Electrohogar",
+        "url": "https://www.plazavea.com.pe/electrohogar",
+        "fast": False,
+        "deep_pages": 3,
+    },
+]
+
+BUCKETS = [
+    ("90%+", 90.0, 99.0, "🚨 90%+ (ERROR / LIQUIDACIÓN EXTREMA)"),
+    ("80-89%", 80.0, 90.0, "🔥 80%–89%"),
+    ("70-79%", 70.0, 80.0, "⚡ 70%–79%"),
+    ("60-69%", 60.0, 70.0, "🏷️ 60%–69%"),
+]
 
 
 def get_db():
@@ -72,11 +108,12 @@ def init_alert_table():
         CREATE TABLE IF NOT EXISTS products (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             store TEXT NOT NULL,
+            seller TEXT,
             name TEXT NOT NULL,
-            url TEXT,
+            url TEXT UNIQUE,
             current_price REAL NOT NULL,
             reference_price REAL,
-            availability TEXT DEFAULT 'Por verificar',
+            availability TEXT DEFAULT 'Disponible',
             updated_at TEXT NOT NULL
         )""")
         con.execute("""
@@ -93,6 +130,15 @@ def init_alert_table():
             last_price REAL NOT NULL,
             alerted_at TEXT NOT NULL
         )""")
+        # Asegura columna seller si ya existía una base antigua
+        cols = [r["name"] for r in con.execute("PRAGMA table_info(products)").fetchall()]
+        if "seller" not in cols:
+            con.execute("ALTER TABLE products ADD COLUMN seller TEXT")
+
+
+def normalize_url(url: str) -> str:
+    p = urlparse(url)
+    return urlunparse((p.scheme, p.netloc.lower(), p.path.rstrip("/"), "", "", ""))
 
 
 def clean_price(value):
@@ -110,19 +156,31 @@ def clean_price(value):
 
 
 def pct_off(current, reference):
-    if not reference or reference <= 0 or not current or current < 0:
-        return 0.0
-    if current >= reference:
+    if not reference or reference <= 0 or not current or current < 0 or current >= reference:
         return 0.0
     return round((1 - current / reference) * 100, 1)
 
 
-def notify_telegram(message):
+def extract_badge_discount(text: str):
+    m = re.search(r"-\s*(\d{1,2})\s*%", text)
+    return float(m.group(1)) if m else None
+
+
+def detect_seller(text: str, default_store: str):
+    m = re.search(r"Vendido por\s+([A-Za-zÁÉÍÓÚñÑ0-9 .&-]{2,35})", text, re.IGNORECASE)
+    return m.group(1).strip() if m else default_store
+
+
+def notify_telegram(message: str) -> bool:
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
+        print("  [Telegram] Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID.")
         return False
     try:
+        # Telegram limita a 4096 caracteres por mensaje
+        if len(message) > 4000:
+            message = message[:3990] + "\n..."
         resp = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
             json={"chat_id": chat_id, "text": message, "disable_web_page_preview": True},
@@ -142,13 +200,27 @@ def with_page_param(url, page_num):
     return f"{url}{separator}page={page_num}"
 
 
+def extract_prices_from_text(text: str):
+    prices = []
+    for match in re.finditer(r"S/\s*([\d,]+(?:\.\d{1,2})?)", text):
+        start = max(0, match.start() - 22)
+        end = min(len(text), match.end() + 22)
+        context = text[start:end].lower()
+        if any(bad in context for bad in ("cuota", "mes", "x ", "sin interés", "hasta", "ahorra")):
+            continue
+        val = clean_price(match.group(1))
+        if val and 5 <= val <= 50000:
+            prices.append(val)
+    return sorted(set(prices))
+
+
+# -------------------- PARSERS POR TIENDA --------------------
+
 def extract_falabella_from_next_data(soup, base_url):
-    """Intenta leer la lista de productos desde los datos internos __NEXT_DATA__."""
     found = []
     next_script = soup.find("script", id="__NEXT_DATA__")
     if not next_script or not next_script.string:
         return found
-
     try:
         data = json.loads(next_script.string)
     except json.JSONDecodeError:
@@ -159,8 +231,9 @@ def extract_falabella_from_next_data(soup, base_url):
             name = node.get("displayName") or node.get("name")
             prices = node.get("prices")
             link = node.get("url")
+            seller = node.get("sellerName") or "Falabella"
             if isinstance(name, str) and isinstance(prices, list) and isinstance(link, str):
-                numeric_prices = []
+                numeric = []
                 ref_price = None
                 curr_price = None
                 for p in prices:
@@ -170,25 +243,24 @@ def extract_falabella_from_next_data(soup, base_url):
                     val = clean_price(raw[0] if isinstance(raw, list) and raw else raw)
                     if not val:
                         continue
-                    numeric_prices.append(val)
+                    numeric.append(val)
                     if p.get("crossed") is True:
                         ref_price = max(ref_price or 0, val)
                     else:
                         curr_price = min(curr_price, val) if curr_price else val
-
-                if numeric_prices:
+                if numeric:
                     if curr_price is None:
-                        curr_price = min(numeric_prices)
-                    if ref_price is None and len(numeric_prices) >= 2:
-                        ref_price = max(numeric_prices)
-
-                    full_url = urljoin(base_url, link)
+                        curr_price = min(numeric)
+                    if ref_price is None and len(numeric) >= 2:
+                        ref_price = max(numeric)
                     if ref_price and ref_price > curr_price:
                         found.append({
-                            "name": name.strip(),
-                            "url": full_url,
+                            "name": name.strip()[:140],
+                            "url": normalize_url(urljoin(base_url, link)),
                             "current_price": curr_price,
                             "reference_price": ref_price,
+                            "seller": str(seller).strip()[:40],
+                            "badge_discount": None,
                             "availability": "Disponible",
                         })
             for v in node.values():
@@ -201,147 +273,19 @@ def extract_falabella_from_next_data(soup, base_url):
     return found
 
 
-def extract_falabella_from_html(soup, base_url):
-    """Respaldo: lee las tarjetas visibles buscando enlaces /product/ y precios S/."""
-    found = []
-    seen = set()
-
-    for link in soup.select('a[href*="/product/"]'):
-        href = link.get("href", "").strip()
-        if not href:
-            continue
-        full_url = urljoin(base_url, href)
-        if full_url in seen:
-            continue
-
-        card = link
-        for _ in range(4):
-            parent = card.parent
-            if not parent:
-                break
-            if len(parent.select('a[href*="/product/"]')) > 2:
-                break
-            card = parent
-
-        text = card.get_text(" ", strip=True)
-        if len(text) > 1200:
-            continue
-
-        prices = []
-        for match in re.finditer(r"S/\s*([\d,]+(?:\.\d{1,2})?)", text):
-            start = max(0, match.start() - 18)
-            end = min(len(text), match.end() + 18)
-            context = text[start:end].lower()
-            if any(bad in context for bad in ("cuota", "mes", "x ", "sin interés")):
-                continue
-            val = clean_price(match.group(1))
-            if val and 10 <= val <= 50000:
-                prices.append(val)
-
-        unique_prices = sorted(set(prices))
-        if len(unique_prices) >= 2:
-            name_text = link.get_text(" ", strip=True) or "Producto Falabella"
-            if len(name_text) < 4:
-                name_text = text[:90]
-            seen.add(full_url)
-            found.append({
-                "name": name_text[:140],
-                "url": full_url,
-                "current_price": unique_prices[0],
-                "reference_price": unique_prices[-1],
-                "availability": "Disponible",
-            })
-
-    return found
-
-
-def parse_falabella_listing(html, base_url):
-    soup = BeautifulSoup(html, "html.parser")
-    items = extract_falabella_from_next_data(soup, base_url)
-    if not items:
-        items = extract_falabella_from_html(soup, base_url)
-
-    dedup = {}
-    for item in items:
-        dedup[item["url"]] = item
-    return list(dedup.values())
-
-
-def parse_ripley_listing(html, base_url):
-    """Ejemplo de extractor para Ripley basado en tarjetas de producto."""
+def parse_generic_cards(html, base_url, store_name, href_selector, skip_urls=None):
     soup = BeautifulSoup(html, "html.parser")
     found = []
     seen = set()
+    skip_urls = skip_urls or set()
 
-    for link in soup.select('a[href*="/p/"], a[href*="/product/"]'):
-        href = link.get("href", "").strip()
-        if not href:
-            continue
-        full_url = urljoin(base_url, href)
-        if full_url in seen:
-            continue
-
-        card = link
-        for _ in range(4):
-            parent = card.parent
-            if not parent:
-                break
-            if len(parent.select('a[href*="/p/"], a[href*="/product/"]')) > 2:
-                break
-            card = parent
-
-        text = card.get_text(" ", strip=True)
-        if len(text) > 1200:
-            continue
-
-        prices = []
-        for match in re.finditer(r"S/\s*([\d,]+(?:\.\d{1,2})?)", text):
-            start = max(0, match.start() - 18)
-            end = min(len(text), match.end() + 18)
-            context = text[start:end].lower()
-            if any(bad in context for bad in ("cuota", "mes", "sin interés")):
-                continue
-            val = clean_price(match.group(1))
-            if val and 10 <= val <= 50000:
-                prices.append(val)
-
-        unique_prices = sorted(set(prices))
-        if len(unique_prices) >= 2:
-            name_text = link.get_text(" ", strip=True) or text[:90]
-            seen.add(full_url)
-            found.append({
-                "name": name_text[:140],
-                "url": full_url,
-                "current_price": unique_prices[0],
-                "reference_price": unique_prices[-1],
-                "availability": "Disponible",
-            })
-
-    return found
-
-
-def parse_oechsle_listing(html, base_url):
-    """Extrae productos con precio actual y de referencia desde listados de Oechsle."""
-    soup = BeautifulSoup(html, "html.parser")
-    found = []
-    seen = set()
-
-    for link in soup.find_all("a", href=True):
+    links = soup.select(href_selector) if href_selector else soup.find_all("a", href=True)
+    for link in links:
         href = link.get("href", "").strip()
         if not href or href.startswith("#") or "javascript:" in href:
             continue
-
-        full_url = urljoin(base_url, href)
-        if "/p" not in full_url.lower() and "oechsle.pe/" not in full_url.lower():
-            continue
-        if full_url.rstrip("/") in {
-            "https://www.oechsle.pe",
-            "https://www.oechsle.pe/tecnologia",
-            "https://www.oechsle.pe/electrohogar",
-            "https://www.oechsle.pe/belleza-y-accesorios/perfumes",
-        }:
-            continue
-        if full_url in seen:
+        full_url = normalize_url(urljoin(base_url, href))
+        if full_url in skip_urls or full_url in seen:
             continue
 
         card = link
@@ -357,19 +301,8 @@ def parse_oechsle_listing(html, base_url):
         if len(text) < 10 or len(text) > 1500:
             continue
 
-        prices = []
-        for match in re.finditer(r"S/\s*([\d,]+(?:\.\d{1,2})?)", text):
-            start = max(0, match.start() - 22)
-            end = min(len(text), match.end() + 22)
-            context = text[start:end].lower()
-            if any(bad in context for bad in ("cuota", "mes", "x ", "oh!", "sin interés", "hasta")):
-                continue
-            val = clean_price(match.group(1))
-            if val and 10 <= val <= 50000:
-                prices.append(val)
-
-        unique_prices = sorted(set(prices))
-        if len(unique_prices) >= 2:
+        prices = extract_prices_from_text(text)
+        if len(prices) >= 2:
             name_text = link.get_text(" ", strip=True)
             if len(name_text) < 4:
                 parts = [p.strip() for p in re.split(r"S/\s*[\d,]+", text) if len(p.strip()) > 3]
@@ -379,38 +312,82 @@ def parse_oechsle_listing(html, base_url):
             found.append({
                 "name": name_text[:140],
                 "url": full_url,
-                "current_price": unique_prices[0],
-                "reference_price": unique_prices[-1],
+                "current_price": prices[0],
+                "reference_price": prices[-1],
+                "seller": detect_seller(text, store_name),
+                "badge_discount": extract_badge_discount(text),
                 "availability": "Disponible",
             })
-
     return found
+
+
+def parse_falabella_listing(html, base_url):
+    soup = BeautifulSoup(html, "html.parser")
+    items = extract_falabella_from_next_data(soup, base_url)
+    if not items:
+        items = parse_generic_cards(html, base_url, "Falabella", 'a[href*="/product/"]')
+    dedup = {it["url"]: it for it in items}
+    return list(dedup.values())
+
+
+def parse_ripley_listing(html, base_url):
+    return parse_generic_cards(html, base_url, "Ripley", 'a[href*="/p/"], a[href*="/product/"]')
+
+
+def parse_oechsle_listing(html, base_url):
+    skip = {
+        "https://www.oechsle.pe",
+        "https://www.oechsle.pe/tecnologia",
+        "https://www.oechsle.pe/electrohogar",
+        "https://www.oechsle.pe/belleza-y-accesorios/perfumes",
+    }
+    return parse_generic_cards(html, base_url, "Oechsle", 'a[href*="/p"]', skip_urls=skip)
+
+
+def parse_plazavea_listing(html, base_url):
+    skip = {
+        "https://www.plazavea.com.pe",
+        "https://www.plazavea.com.pe/tecnologia",
+        "https://www.plazavea.com.pe/electrohogar",
+    }
+    return parse_generic_cards(html, base_url, "Plaza Vea", 'a[href*="/p"]', skip_urls=skip)
 
 
 STORE_PARSERS = {
     "Falabella": parse_falabella_listing,
     "Ripley": parse_ripley_listing,
     "Oechsle": parse_oechsle_listing,
+    "Plaza Vea": parse_plazavea_listing,
 }
 
 
-def fetch_page_html(page, url):
-    page.goto(url, wait_until="domcontentloaded", timeout=35000)
-    page.wait_for_timeout(4500)
-    page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.6)")
-    page.wait_for_timeout(2000)
-    return page.content()
+# -------------------- PRECIO REAL Y ALERTAS --------------------
+
+def real_reference_price(con, product_id: int, listed_ref: float):
+    rows = con.execute(
+        "SELECT price FROM price_history WHERE product_id=? ORDER BY id DESC LIMIT 12",
+        (product_id,),
+    ).fetchall()
+    hist = [r["price"] for r in rows if r["price"] and r["price"] > 0]
+    if len(hist) >= 4:
+        hist_anchor = median(hist)
+        # Evita precios tachados inflados: no supera en más de 25% la mediana histórica
+        return min(listed_ref, hist_anchor * 1.25) if listed_ref else hist_anchor
+    return listed_ref
 
 
-def save_and_alert(store, category, item, min_discount):
+def classify_bucket(discount: float):
+    for label, low, high, title in BUCKETS:
+        if low <= discount < high:
+            return label, title
+    return None, None
+
+
+def save_and_evaluate(store, category, item):
     url = item["url"]
     current = item["current_price"]
-    reference = item["reference_price"]
-    discount = pct_off(current, reference)
-
-    if discount >= 99.0:
-        return False, discount, "Descartado (posible fallo de lectura >=99%)"
-
+    listed_ref = item["reference_price"]
+    seller = item.get("seller") or store
     now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
     with get_db() as con:
@@ -418,15 +395,15 @@ def save_and_alert(store, category, item, min_discount):
         if existing:
             pid = existing["id"]
             con.execute(
-                "UPDATE products SET current_price=?, reference_price=?, availability=?, updated_at=? WHERE id=?",
-                (current, reference, item["availability"], now, pid),
+                "UPDATE products SET current_price=?, reference_price=?, seller=?, availability=?, updated_at=? WHERE id=?",
+                (current, listed_ref, seller, item["availability"], now, pid),
             )
         else:
             cur = con.execute(
                 """INSERT INTO products
-                (store, name, url, current_price, reference_price, availability, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (store, item["name"], url, current, reference, item["availability"], now),
+                (store, seller, name, url, current_price, reference_price, availability, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (store, seller, item["name"], url, current, listed_ref, item["availability"], now),
             )
             pid = cur.lastrowid
 
@@ -435,39 +412,106 @@ def save_and_alert(store, category, item, min_discount):
             (pid, current, now),
         )
 
-        if discount < min_discount:
-            return False, discount, "Bajo umbral (menor a 80%)"
+        ref_real = real_reference_price(con, pid, listed_ref)
+        discount = pct_off(current, ref_real)
+        if discount < 60.0 or discount >= 99.0:
+            return None
 
         prev = con.execute("SELECT last_price FROM alert_log WHERE url=?", (url,)).fetchone()
         if prev:
             extra_drop = pct_off(current, prev["last_price"])
             if extra_drop < MIN_EXTRA_DROP_FOR_REALERT:
-                return False, discount, "Ya alertado"
+                return None
 
-        etiqueta = "🚨 ERROR DE PRECIO / OFERTA 80%+"
+        bucket_label, bucket_title = classify_bucket(discount)
+        if not bucket_label:
+            return None
 
-        msg = (
-            f"{etiqueta} ({discount}%)\n"
-            f"Categoría: {category}\n"
-            f"{item['name']}\n"
-            f"Tienda: {store}\n"
-            f"Precio actual: S/ {current:.2f}\n"
-            f"Referencia: S/ {reference:.2f}\n"
-            f"{url}"
-        )
-        ok = notify_telegram(msg)
-        if ok:
-            con.execute(
-                """INSERT INTO alert_log(url, last_price, alerted_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(url) DO UPDATE SET last_price=excluded.last_price, alerted_at=excluded.alerted_at""",
-                (url, current, now),
+        result = {
+            "store": store,
+            "seller": seller,
+            "category": category,
+            "name": item["name"],
+            "url": url,
+            "current": current,
+            "real_ref": ref_real,
+            "listed_ref": listed_ref,
+            "discount": discount,
+            "badge": item.get("badge_discount"),
+            "bucket": bucket_label,
+            "bucket_title": bucket_title,
+        }
+
+        # Alerta INMEDIATA solo para 80%–98%
+        if discount >= 80.0:
+            badge_txt = f" (Etiqueta web: -{int(result['badge'])}%)" if result["badge"] else ""
+            seller_txt = f" | Vendedor: {seller}" if seller.lower() != store.lower() else f" | Vendido por {store}"
+            msg = (
+                f"{bucket_title} — -{discount}%{badge_txt}\n"
+                f"🛍️ {item['name']}\n"
+                f"🏬 {store}{seller_txt} | {category}\n"
+                f"💰 Ahora: S/ {current:.2f}\n"
+                f"📉 Ref. real: S/ {ref_real:.2f} (Tachado: S/ {listed_ref:.2f})\n"
+                f"🔗 {url}"
             )
-        return ok, discount, "Alertado" if ok else "Error Telegram"
+            if notify_telegram(msg):
+                con.execute(
+                    """INSERT INTO alert_log(url, last_price, alerted_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(url) DO UPDATE SET last_price=excluded.last_price, alerted_at=excluded.alerted_at""",
+                    (url, current, now),
+                )
+        return result
+
+
+def send_digest_60_79(findings_by_bucket):
+    parts = ["📊 RESUMEN RADAR PERÚ (60%–79% — PRECIO REAL)"]
+    urls_to_log = []
+
+    for label in ("70-79%", "60-69%"):
+        items = findings_by_bucket.get(label, [])
+        if not items:
+            continue
+        title = items[0]["bucket_title"]
+        items.sort(key=lambda x: (x["discount"], x["real_ref"] - x["current"]), reverse=True)
+        parts.append(f"\n{title} ({len(items)})")
+        for it in items[:10]:
+            parts.append(
+                f"• [{it['store']}] {it['name'][:52]}\n"
+                f"  S/ {it['current']:.2f} (ref S/ {it['real_ref']:.2f}, -{it['discount']:.1f}%)\n"
+                f"  {it['url']}"
+            )
+            urls_to_log.append((it["url"], it["current"]))
+
+    if not urls_to_log:
+        return
+
+    if notify_telegram("\n".join(parts)):
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        with get_db() as con:
+            for u, price in urls_to_log:
+                con.execute(
+                    """INSERT INTO alert_log(url, last_price, alerted_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(url) DO UPDATE SET last_price=excluded.last_price, alerted_at=excluded.alerted_at""",
+                    (u, price, now),
+                )
+
+
+def fetch_page_html(page, url):
+    page.goto(url, wait_until="domcontentloaded", timeout=35000)
+    page.wait_for_timeout(3200)
+    page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.65)")
+    page.wait_for_timeout(1500)
+    return page.content()
 
 
 def run_all():
     init_alert_table()
+    active_targets = [t for t in TARGETS if (t.get("fast") if SCAN_MODE == "rapido" else True)]
+    print(f"Iniciando escaneo en modo: {SCAN_MODE.upper()} ({len(active_targets)} categorías)")
+
+    findings_by_bucket = {"90%+": [], "80-89%": [], "70-79%": [], "60-69%": []}
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -481,36 +525,20 @@ def run_all():
         )
         page = context.new_page()
 
-        for target in TARGETS:
+        for target in active_targets:
             store = target["store"]
-            url_base = target["url"]
             category = target["category"]
-            min_disc = target["min_discount"]
-            max_pages = target.get("max_pages", 1)
-
-            if "PEGA_AQUI" in url_base:
-                print(f"[OMITIDO] Falta pegar la URL real para {store} - {category}")
-                continue
+            url_base = target["url"]
+            max_pages = 1 if SCAN_MODE == "rapido" else target.get("deep_pages", 4)
 
             parser = STORE_PARSERS.get(store)
             if not parser:
-                print(f"[OMITIDO] Aún no existe parser para la tienda: {store}")
                 continue
 
-            max_cap = target.get("max_pages_cap", 25)
             prev_urls = None
-            num = 0
-
-            while True:
-                num += 1
-                if max_pages is not None and num > max_pages:
-                    break
-                if num > max_cap:
-                    print(f"  -> Límite de seguridad alcanzado ({max_cap} páginas). Pasando a la siguiente categoría.")
-                    break
-
+            for num in range(1, max_pages + 1):
                 page_url = with_page_param(url_base, num)
-                print(f"\n[ESCANEANDO] {store} | {category} | Página {num}: {page_url}")
+                print(f"\n[{SCAN_MODE.upper()}] {store} | {category} | Página {num}: {page_url}")
                 try:
                     html = fetch_page_html(page, page_url)
                 except Exception as exc:
@@ -518,30 +546,28 @@ def run_all():
                     break
 
                 items = parser(html, page_url)
-                current_urls = [x["url"] for x in items]
                 print(f"  -> Productos leídos: {len(items)}")
-
                 if not items:
-                    print("  -> Página vacía o sin productos detectados. Fin de la categoría.")
                     break
 
-                if prev_urls is not None and current_urls == prev_urls:
-                    print("  -> Mismos productos que la página anterior (fin de paginación).")
+                cur_urls = [x["url"] for x in items]
+                if prev_urls is not None and cur_urls == prev_urls:
+                    print("  -> Mismos productos que la página anterior. Fin.")
                     break
+                prev_urls = cur_urls
 
-                prev_urls = current_urls
-
-                alertas = 0
                 for item in items:
-                    sent, disc, status = save_and_alert(store, category, item, min_disc)
-                    if sent:
-                        alertas += 1
-                        print(f"     [ALERTA {disc}%] {item['name'][:60]} -> S/ {item['current_price']:.2f}")
+                    res = save_and_evaluate(store, category, item)
+                    if res:
+                        findings_by_bucket[res["bucket"]].append(res)
+                        print(f"     [{res['bucket']} | -{res['discount']}%] {res['name'][:50]} -> S/ {res['current']:.2f}")
 
-                print(f"  -> Alertas 80%+ enviadas en esta página: {alertas}")
-                time.sleep(4)
+                if num < max_pages:
+                    time.sleep(2)
 
         browser.close()
+
+    send_digest_60_79(findings_by_bucket)
     print("\nEscaneo completado.")
 
 
