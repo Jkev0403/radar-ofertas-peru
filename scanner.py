@@ -32,21 +32,21 @@ TARGETS = [
     "category": "Tecnología",
     "url": "https://www.falabella.com.pe/falabella-pe/category/cat40793/Tecnologia",
     "fast": True,
-    "deep_pages": 5,
+    "deep_pages": 8,
 },
 {
     "store": "Falabella",
     "category": "Descuentos CMR",
     "url": "https://www.falabella.com.pe/falabella-pe/collection/descuentos-cmr",
     "fast": True,
-    "deep_pages": 4,
+    "deep_pages": 8,
 },
 {
     "store": "Falabella",
     "category": "Perfumes",
     "url": "https://www.falabella.com.pe/falabella-pe/category/cat40727/Perfumes",
     "fast": False,
-    "deep_pages": 4,
+    "deep_pages": 8,
 },
     # --- OECHSLE ---
     {
@@ -54,21 +54,21 @@ TARGETS = [
         "category": "Tecnología",
         "url": "https://www.oechsle.pe/tecnologia",
         "fast": True,
-        "deep_pages": 4,
+        "deep_pages": 8,
     },
     {
         "store": "Oechsle",
         "category": "Electrohogar",
         "url": "https://www.oechsle.pe/electrohogar",
         "fast": True,
-        "deep_pages": 4,
+        "deep_pages": 8,
     },
     {
         "store": "Oechsle",
         "category": "Perfumes",
         "url": "https://www.oechsle.pe/belleza-y-accesorios/perfumes",
         "fast": False,
-        "deep_pages": 3,
+        "deep_pages": 8,
     },
     # --- RIPLEY ---
     {
@@ -76,7 +76,7 @@ TARGETS = [
         "category": "Tecnología",
         "url": "https://simple.ripley.com.pe/tecnologia",
         "fast": True,
-        "deep_pages": 4,
+        "deep_pages": 8,
     },
     # --- PLAZA VEA ---
     {
@@ -84,14 +84,14 @@ TARGETS = [
         "category": "Tecnología",
         "url": "https://www.plazavea.com.pe/tecnologia",
         "fast": True,
-        "deep_pages": 4,
+        "deep_pages": 8,
     },
     {
         "store": "Plaza Vea",
         "category": "Electrohogar",
         "url": "https://www.plazavea.com.pe/electrohogar",
         "fast": False,
-        "deep_pages": 3,
+        "deep_pages": 8,
     },
 ]
 
